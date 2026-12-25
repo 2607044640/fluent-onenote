@@ -1393,8 +1393,9 @@ var ContextMenuHelper = class _ContextMenuHelper {
       return false;
     }
   }
-  /** Helper: Rename a Note file (and its companion folder if Folder-Note) */
+  /** Helper: Rename a Note file (and its enclosing or sibling folder if Folder-Note) */
   static async renamePage(app, page, newName) {
+    var _a;
     const cleanName = newName.replace(/\.md$/i, "").trim();
     if (!cleanName) {
       new import_obsidian3.Notice("Note name cannot be empty");
@@ -1407,26 +1408,79 @@ var ContextMenuHelper = class _ContextMenuHelper {
       new import_obsidian3.Notice('Note name contains invalid characters (/ \\ : * ? " < > |)');
       return false;
     }
-    const file = app.vault.getAbstractFileByPath(page.filepath);
-    if (!file || !(file instanceof import_obsidian3.TFile)) {
+    const isCaseOnlyRename = cleanName.toLowerCase() === page.name.toLowerCase();
+    const joinPath = (dir, leaf) => !dir || dir === "/" ? leaf : `${dir}/${leaf}`;
+    const fileAbstract = app.vault.getAbstractFileByPath(page.filepath);
+    const file = fileAbstract instanceof import_obsidian3.TFile ? fileAbstract : null;
+    const enclosingFolderAbstract = page.folderPath ? app.vault.getAbstractFileByPath(page.folderPath) : (file == null ? void 0 : file.parent) && file.parent.name === page.name ? file.parent : null;
+    const enclosingFolder = enclosingFolderAbstract instanceof import_obsidian3.TFolder && (!file || ((_a = file.parent) == null ? void 0 : _a.path) === enclosingFolderAbstract.path) ? enclosingFolderAbstract : null;
+    if (enclosingFolder) {
+      const folderParentDir = enclosingFolder.parent ? enclosingFolder.parent.path : "";
+      const oldFolderPath = enclosingFolder.path;
+      const newFolderPath2 = joinPath(folderParentDir, cleanName);
+      const newInnerFilePath = joinPath(oldFolderPath, `${cleanName}.md`);
+      if (!isCaseOnlyRename && app.vault.getAbstractFileByPath(newFolderPath2)) {
+        new import_obsidian3.Notice(`A note or folder with name "${cleanName}" already exists`);
+        return false;
+      }
+      if (file && !isCaseOnlyRename && app.vault.getAbstractFileByPath(newInnerFilePath)) {
+        new import_obsidian3.Notice(`A sub-page with name "${cleanName}" already exists inside "${page.name}"`);
+        return false;
+      }
+      try {
+        if (file) {
+          await app.fileManager.renameFile(file, newInnerFilePath);
+        }
+        try {
+          await app.fileManager.renameFile(enclosingFolder, newFolderPath2);
+        } catch (folderErr) {
+          if (file && file.path === newInnerFilePath) {
+            try {
+              await app.fileManager.renameFile(file, joinPath(oldFolderPath, `${page.name}.md`));
+            } catch (rollbackErr) {
+              console.error("Failed to roll back note rename:", rollbackErr);
+            }
+          }
+          throw folderErr;
+        }
+        new import_obsidian3.Notice(`Renamed note to "${cleanName}"`);
+        return true;
+      } catch (err) {
+        console.error("Failed to rename parent note:", err);
+        new import_obsidian3.Notice(`Failed to rename note: ${(err == null ? void 0 : err.message) || err}`);
+        return false;
+      }
+    }
+    if (!file) {
       new import_obsidian3.Notice("Note file not found");
       return false;
     }
     const parentDir = file.parent ? file.parent.path : "";
-    const newFilePath = !parentDir || parentDir === "/" ? `${cleanName}.md` : `${parentDir}/${cleanName}.md`;
-    if (app.vault.getAbstractFileByPath(newFilePath)) {
+    const newFilePath = joinPath(parentDir, `${cleanName}.md`);
+    if (!isCaseOnlyRename && app.vault.getAbstractFileByPath(newFilePath)) {
       new import_obsidian3.Notice(`A note with name "${cleanName}" already exists`);
       return false;
     }
-    const companionFolderPath = !parentDir || parentDir === "/" ? page.name : `${parentDir}/${page.name}`;
+    const companionFolderPath = joinPath(parentDir, page.name);
     const companionFolder = app.vault.getAbstractFileByPath(companionFolderPath);
-    const hasCompanionFolder = companionFolder && companionFolder instanceof import_obsidian3.TFolder;
+    const hasCompanionFolder = companionFolder instanceof import_obsidian3.TFolder;
+    const newFolderPath = joinPath(parentDir, cleanName);
+    if (hasCompanionFolder && !isCaseOnlyRename && app.vault.getAbstractFileByPath(newFolderPath)) {
+      new import_obsidian3.Notice(`A folder with name "${cleanName}" already exists`);
+      return false;
+    }
     try {
       await app.fileManager.renameFile(file, newFilePath);
       if (hasCompanionFolder) {
-        const newFolderPath = !parentDir || parentDir === "/" ? cleanName : `${parentDir}/${cleanName}`;
-        if (!app.vault.getAbstractFileByPath(newFolderPath)) {
+        try {
           await app.fileManager.renameFile(companionFolder, newFolderPath);
+        } catch (folderErr) {
+          try {
+            await app.fileManager.renameFile(file, joinPath(parentDir, `${page.name}.md`));
+          } catch (rollbackErr) {
+            console.error("Failed to roll back note rename:", rollbackErr);
+          }
+          throw folderErr;
         }
       }
       new import_obsidian3.Notice(`Renamed note to "${cleanName}"`);

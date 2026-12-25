@@ -352,7 +352,7 @@ export class ContextMenuHelper {
         }
     }
 
-    /** Helper: Rename a Note file (and its companion folder if Folder-Note) */
+    /** Helper: Rename a Note file (and its enclosing or sibling folder if Folder-Note) */
     public static async renamePage(app: App, page: PageInfo, newName: string): Promise<boolean> {
         const cleanName = newName.replace(/\.md$/i, "").trim();
         if (!cleanName) {
@@ -367,34 +367,105 @@ export class ContextMenuHelper {
             return false;
         }
 
-        const file = app.vault.getAbstractFileByPath(page.filepath);
-        if (!file || !(file instanceof TFile)) {
+        const isCaseOnlyRename = cleanName.toLowerCase() === page.name.toLowerCase();
+        const joinPath = (dir: string, leaf: string) => (!dir || dir === "/" ? leaf : `${dir}/${leaf}`);
+
+        const fileAbstract = app.vault.getAbstractFileByPath(page.filepath);
+        const file = fileAbstract instanceof TFile ? fileAbstract : null;
+
+        // Case 1: Enclosing Folder-Note (e.g. "Section/Parent/Parent.md" inside "Section/Parent/")
+        const enclosingFolderAbstract = page.folderPath
+            ? app.vault.getAbstractFileByPath(page.folderPath)
+            : (file?.parent && file.parent.name === page.name ? file.parent : null);
+        const enclosingFolder =
+            enclosingFolderAbstract instanceof TFolder &&
+            (!file || file.parent?.path === enclosingFolderAbstract.path)
+                ? enclosingFolderAbstract
+                : null;
+
+        if (enclosingFolder) {
+            const folderParentDir = enclosingFolder.parent ? enclosingFolder.parent.path : "";
+            const oldFolderPath = enclosingFolder.path;
+            const newFolderPath = joinPath(folderParentDir, cleanName);
+            const newInnerFilePath = joinPath(oldFolderPath, `${cleanName}.md`);
+
+            if (!isCaseOnlyRename && app.vault.getAbstractFileByPath(newFolderPath)) {
+                new Notice(`A note or folder with name "${cleanName}" already exists`);
+                return false;
+            }
+            if (file && !isCaseOnlyRename && app.vault.getAbstractFileByPath(newInnerFilePath)) {
+                new Notice(`A sub-page with name "${cleanName}" already exists inside "${page.name}"`);
+                return false;
+            }
+
+            try {
+                // 1. Rename the inner folder-note file while its enclosing folder path is stable
+                if (file) {
+                    await app.fileManager.renameFile(file, newInnerFilePath);
+                }
+
+                // 2. Rename the enclosing folder so directory and filename stay paired (keeps sub-pages inside)
+                try {
+                    await app.fileManager.renameFile(enclosingFolder, newFolderPath);
+                } catch (folderErr) {
+                    if (file && file.path === newInnerFilePath) {
+                        try {
+                            await app.fileManager.renameFile(file, joinPath(oldFolderPath, `${page.name}.md`));
+                        } catch (rollbackErr) {
+                            console.error("Failed to roll back note rename:", rollbackErr);
+                        }
+                    }
+                    throw folderErr;
+                }
+
+                new Notice(`Renamed note to "${cleanName}"`);
+                return true;
+            } catch (err: any) {
+                console.error("Failed to rename parent note:", err);
+                new Notice(`Failed to rename note: ${err?.message || err}`);
+                return false;
+            }
+        }
+
+        // Case 2: Standalone note (with optional legacy sibling companion folder)
+        if (!file) {
             new Notice("Note file not found");
             return false;
         }
 
         const parentDir = file.parent ? file.parent.path : "";
-        const newFilePath = (!parentDir || parentDir === "/") ? `${cleanName}.md` : `${parentDir}/${cleanName}.md`;
+        const newFilePath = joinPath(parentDir, `${cleanName}.md`);
 
-        if (app.vault.getAbstractFileByPath(newFilePath)) {
+        if (!isCaseOnlyRename && app.vault.getAbstractFileByPath(newFilePath)) {
             new Notice(`A note with name "${cleanName}" already exists`);
             return false;
         }
 
-        // Check if this note is a Folder-Note (has companion folder)
-        const companionFolderPath = (!parentDir || parentDir === "/") ? page.name : `${parentDir}/${page.name}`;
+        const companionFolderPath = joinPath(parentDir, page.name);
         const companionFolder = app.vault.getAbstractFileByPath(companionFolderPath);
-        const hasCompanionFolder = companionFolder && companionFolder instanceof TFolder;
+        const hasCompanionFolder = companionFolder instanceof TFolder;
+        const newFolderPath = joinPath(parentDir, cleanName);
+
+        if (hasCompanionFolder && !isCaseOnlyRename && app.vault.getAbstractFileByPath(newFolderPath)) {
+            new Notice(`A folder with name "${cleanName}" already exists`);
+            return false;
+        }
 
         try {
             // 1. Rename the markdown note file
             await app.fileManager.renameFile(file, newFilePath);
 
-            // 2. If companion folder exists, rename the companion folder as well to maintain Folder-Note fusion!
+            // 2. If sibling companion folder exists, rename it as well to maintain Folder-Note pairing
             if (hasCompanionFolder) {
-                const newFolderPath = (!parentDir || parentDir === "/") ? cleanName : `${parentDir}/${cleanName}`;
-                if (!app.vault.getAbstractFileByPath(newFolderPath)) {
+                try {
                     await app.fileManager.renameFile(companionFolder, newFolderPath);
+                } catch (folderErr) {
+                    try {
+                        await app.fileManager.renameFile(file, joinPath(parentDir, `${page.name}.md`));
+                    } catch (rollbackErr) {
+                        console.error("Failed to roll back note rename:", rollbackErr);
+                    }
+                    throw folderErr;
                 }
             }
 
